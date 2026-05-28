@@ -1,0 +1,15 @@
+venv/
+venv_gpu/
+.venv/
+__pycache__/
+*.pyc
+*.pkl
+*.h5
+*.pt
+*.pth
+*.ckpt
+*.npy
+datasets/
+data/
+node_modules/
+.env

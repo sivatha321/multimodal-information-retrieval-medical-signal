@@ -1,0 +1,342 @@
+import os
+import ast
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import wfdb
+import optuna
+from scipy.signal import resample
+from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+from transformers import AutoModel
+
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Using device:", device)
+
+PTB_PATH = r"C:\ECG_Projects\ECG_Embedding_Comparison\data\ptb-xl"
+CSV_PATH = os.path.join(PTB_PATH, "ptbxl_database.csv")
+TARGET_FS = 4000
+
+MODELS = [
+    "facebook/wav2vec2-base",
+    "facebook/wav2vec2-large",
+    "microsoft/wavlm-base",
+    "facebook/hubert-base-ls960",
+    "superb/wav2vec2-base-superb-er"
+]
+
+# ==========================
+# EARLY STOPPING CLASS
+# ==========================
+class EarlyStopping:
+    """
+    Stops training when the monitored metric stops improving.
+    patience : how many epochs to wait after last improvement
+    min_delta: minimum change to count as improvement
+    """
+    def __init__(self, patience=10, min_delta=1e-4):
+        self.patience   = patience
+        self.min_delta  = min_delta
+        self.best_loss  = np.inf
+        self.counter    = 0
+        self.best_state = None
+
+    def step(self, val_loss, model):
+        if val_loss < self.best_loss - self.min_delta:
+            self.best_loss  = val_loss
+            self.counter    = 0
+            # Save best model weights
+            self.best_state = {k: v.clone() for k, v in model.state_dict().items()}
+        else:
+            self.counter += 1
+
+    def should_stop(self):
+        return self.counter >= self.patience
+
+    def restore_best(self, model):
+        if self.best_state is not None:
+            model.load_state_dict(self.best_state)
+
+
+# ==========================
+# LOAD PTB-XL
+# ==========================
+def load_ptbxl():
+    print("Loading PTB-XL dataset...")
+    df = pd.read_csv(CSV_PATH)
+    signals, labels = [], []
+    for _, row in df.iterrows():
+        record_path = os.path.join(PTB_PATH, row["filename_hr"])
+        try:
+            record = wfdb.rdrecord(record_path)
+            signal = record.p_signal[:, 0]
+            fs = record.fs
+            num_samples = int(len(signal) * TARGET_FS / fs)
+            signal = resample(signal, num_samples)
+            std = np.std(signal)
+            if std == 0:
+                continue
+            signal = (signal - np.mean(signal)) / std
+            scp_dict = ast.literal_eval(row["scp_codes"])
+            labels.append("Normal" if "NORM" in scp_dict else "Abnormal")
+            signals.append(signal)
+        except Exception:
+            continue
+    print("Total signals loaded:", len(signals))
+    return signals, labels
+
+
+# ==========================
+# DYNAMIC MLP
+# ==========================
+class DynamicMLP(nn.Module):
+    def __init__(self, input_dim, num_classes, hidden_sizes, activation_fn, dropout_rate):
+        super().__init__()
+        act_map = {
+            "relu":       nn.ReLU(),
+            "leaky_relu": nn.LeakyReLU(),
+            "elu":        nn.ELU(),
+            "tanh":       nn.Tanh(),
+            "silu":       nn.SiLU()
+        }
+        activation = act_map[activation_fn]
+        layers = []
+        in_features = input_dim
+        for hidden_size in hidden_sizes:
+            layers.append(nn.Linear(in_features, hidden_size))
+            layers.append(activation)
+            layers.append(nn.Dropout(dropout_rate))
+            in_features = hidden_size
+        layers.append(nn.Linear(in_features, num_classes))
+        self.network = nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.network(x)
+
+
+# ==========================
+# TRAINING HELPER WITH EARLY STOPPING
+# ==========================
+def train_model(model, X_train, y_train, X_val, y_val,
+                criterion, optimizer,
+                max_epochs=100, patience=10):
+    """
+    Trains model with early stopping monitored on validation loss.
+    Returns the epoch at which training stopped.
+    """
+    es = EarlyStopping(patience=patience, min_delta=1e-4)
+
+    for epoch in range(max_epochs):
+        # --- Training step ---
+        model.train()
+        optimizer.zero_grad()
+        loss = criterion(model(X_train), y_train)
+        loss.backward()
+        optimizer.step()
+
+        # --- Validation loss for early stopping ---
+        model.eval()
+        with torch.no_grad():
+            val_loss = criterion(model(X_val), y_val).item()
+
+        es.step(val_loss, model)
+
+        if es.should_stop():
+            print(f"      Early stopping at epoch {epoch+1}/{max_epochs} "
+                  f"(best val_loss={es.best_loss:.4f})")
+            break
+
+    # Restore weights from best epoch
+    es.restore_best(model)
+    return model
+
+
+# ==========================
+# OPTUNA OBJECTIVE (with early stopping)
+# ==========================
+def build_optuna_objective(X_tr, y_tr, X_val, y_val, input_dim):
+    def objective(trial):
+        torch.cuda.empty_cache()
+        n_layers      = trial.suggest_int("n_layers", 1, 15)
+        hidden_sizes  = [
+            trial.suggest_categorical(f"hidden_size_l{i}", [32, 64, 128, 256, 512])
+            for i in range(n_layers)
+        ]
+        activation_fn = trial.suggest_categorical(
+            "activation_fn", ["relu", "leaky_relu", "elu", "tanh", "silu"]
+        )
+        dropout_rate  = trial.suggest_float("dropout_rate", 0.0, 0.6)
+        lr            = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
+
+        model     = DynamicMLP(input_dim, 2, hidden_sizes, activation_fn, dropout_rate).to(device)
+        criterion = nn.CrossEntropyLoss()
+        optimizer = optim.Adam(model.parameters(), lr=lr)
+
+        # Early stopping active during Optuna search too
+        model = train_model(
+            model, X_tr, y_tr, X_val, y_val,
+            criterion, optimizer,
+            max_epochs=100, patience=10
+        )
+
+        model.eval()
+        with torch.no_grad():
+            preds = torch.argmax(model(X_val), dim=1)
+
+        return f1_score(y_val.cpu().numpy(), preds.cpu().numpy(), average="macro")
+
+    return objective
+
+
+# ==========================
+# TRAIN + EVALUATE
+# Split ratio: 60% train | 20% val (Optuna) | 20% test
+# ==========================
+def train_and_evaluate(embeddings, labels_encoded, n_optuna_trials=150):
+
+    accs, precs, recs, f1s = [], [], [], []
+
+    skf = StratifiedKFold(n_splits=2, shuffle=True, random_state=42)
+    input_dim = embeddings.shape[1]
+
+    for fold, (trainval_idx, test_idx) in enumerate(skf.split(embeddings, labels_encoded)):
+        print(f"  Fold {fold+1}/5 — running Optuna ({n_optuna_trials} trials)...")
+
+        # Split: train=60%, val=20%, test=20%
+        train_idx, val_idx = train_test_split(
+            trainval_idx,
+            test_size=0.25,           # 0.25 × 80% = 20% of total
+            stratify=labels_encoded[trainval_idx],
+            random_state=42
+        )
+
+        X_train = torch.tensor(embeddings[train_idx], dtype=torch.float32).to(device)
+        X_val   = torch.tensor(embeddings[val_idx],   dtype=torch.float32).to(device)
+        X_test  = torch.tensor(embeddings[test_idx],  dtype=torch.float32).to(device)
+
+        y_train = torch.tensor(labels_encoded[train_idx], dtype=torch.long).to(device)
+        y_val   = torch.tensor(labels_encoded[val_idx],   dtype=torch.long).to(device)
+        y_test  = torch.tensor(labels_encoded[test_idx],  dtype=torch.long).to(device)
+
+        # ---- Optuna hyperparameter search -----------------------------------
+        study = optuna.create_study(direction="maximize")
+        study.optimize(
+        build_optuna_objective(X_train, y_train, X_val, y_val, input_dim),
+        n_trials=n_optuna_trials,
+        show_progress_bar=False,
+        catch=(RuntimeError, torch.cuda.OutOfMemoryError)  # ← add this
+)
+
+
+        best_params = study.best_params
+        print(f"    Best params: {best_params}")
+
+        # ---- Retrain best model on train+val, evaluate on test --------------
+        hidden_sizes = [
+            best_params[f"hidden_size_l{i}"]
+            for i in range(best_params["n_layers"])
+        ]
+
+        best_model = DynamicMLP(
+            input_dim, 2,
+            hidden_sizes,
+            best_params["activation_fn"],
+            best_params["dropout_rate"]
+        ).to(device)
+
+        # Combine train + val for final retraining
+        X_trainval = torch.cat([X_train, X_val], dim=0)
+        y_trainval = torch.cat([y_train, y_val], dim=0)
+
+        criterion = nn.CrossEntropyLoss()
+        optimizer = optim.Adam(best_model.parameters(), lr=best_params["lr"])
+
+        # Early stopping also active during final retraining
+        # Use X_val as the validation set for early stopping signal
+        best_model = train_model(
+            best_model, X_trainval, y_trainval, X_val, y_val,
+            criterion, optimizer,
+            max_epochs=100, patience=10
+        )
+
+        best_model.eval()
+        with torch.no_grad():
+            preds = torch.argmax(best_model(X_test), dim=1)
+
+        y_test_np = y_test.cpu().numpy()
+        preds_np  = preds.cpu().numpy()
+
+        accs.append(accuracy_score(y_test_np, preds_np))
+        precs.append(precision_score(y_test_np, preds_np, average="macro"))
+        recs.append(recall_score(y_test_np, preds_np, average="macro"))
+        f1s.append(f1_score(y_test_np, preds_np, average="macro"))
+
+    return np.mean(accs), np.mean(precs), np.mean(recs), np.mean(f1s)
+
+
+# ==========================
+# MAIN
+# ==========================
+signals, labels = load_ptbxl()
+if len(signals) == 0:
+    print("ERROR: No signals loaded.")
+    exit()
+
+le = LabelEncoder()
+labels_encoded = le.fit_transform(labels)
+results = []
+
+for model_name in MODELS:
+    print("\n====================================")
+    print("Running model:", model_name)
+    print("====================================")
+
+    safe_name  = model_name.replace("/", "_")
+    embed_file = f"ptbxl_embeddings_{safe_name}.npy"
+
+    if os.path.exists(embed_file):
+        print("Loading cached embeddings...")
+        embeddings = np.load(embed_file)
+    else:
+        print("Computing embeddings...")
+        model = AutoModel.from_pretrained(model_name)
+        model.to(device)
+        model.eval()
+        embeddings = []
+        for idx, signal in enumerate(signals):
+            tensor = torch.tensor(signal, dtype=torch.float32).unsqueeze(0).to(device)
+            with torch.no_grad():
+                output = model(tensor)
+            embeddings.append(output.last_hidden_state.mean(dim=1).cpu().numpy()[0])
+            torch.cuda.empty_cache()
+            if (idx + 1) % 200 == 0:
+                print(f"Processed {idx+1}/{len(signals)}")
+        embeddings = np.array(embeddings)
+        np.save(embed_file, embeddings)
+        print("Embeddings saved.")
+
+    acc, prec, rec, f1 = train_and_evaluate(embeddings, labels_encoded, n_optuna_trials=200)
+    print("Accuracy :", acc)
+    print("Precision:", prec)
+    print("Recall   :", rec)
+    print("F1-score :", f1)
+    results.append({
+        "Model":     model_name,
+        "Accuracy":  acc,
+        "Precision": prec,
+        "Recall":    rec,
+        "F1":        f1
+    })
+
+df_results = pd.DataFrame(results)
+df_results["Efficiency"] = df_results[["Accuracy","Precision","Recall","F1"]].mean(axis=1)
+print("\n====================================")
+print("FINAL COMPARISON TABLE")
+print("====================================")
+print(df_results)
+print("\n🏆 BEST MODEL:", df_results.loc[df_results["Efficiency"].idxmax(), "Model"])
